@@ -7,6 +7,7 @@
 #include <windowsx.h>
 
 #include "Menu.hpp"
+#include "file_log.hpp"
 
 namespace Menu
 {
@@ -168,6 +169,7 @@ namespace Menu
             case WM_KEYDOWN: {
                 if (wParam == 'M') {
                     isMenuActive = !isMenuActive;
+                    market_log::event(isMenuActive ? "Menu opened" : "Menu closed");
                     return 0;
                 }
             break;

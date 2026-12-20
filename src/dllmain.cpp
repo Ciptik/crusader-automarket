@@ -16,7 +16,7 @@
 
 #include "MinHook.h"
 
-#include "log.hpp"
+#include "file_log.hpp"
 #include "internal.hpp"
 #include "menu.hpp"
 
@@ -65,7 +65,6 @@ BltFn pBlt = nullptr;
 BltFn oBlt = nullptr;
 HRESULT WINAPI MyBlt(IDirectDrawSurface* pDestSurface, LPCRECT lpDestRect, IDirectDrawSurface* pSrcSurface, LPCRECT lpSrcRect, DWORD dwFlags, LPDDBLTFX lpDDBltFx);
 
-// UDPLogger logger("192.168.1.169", 7878);
 GameInterface driver;
 
 HWND g_hwnd;
@@ -104,10 +103,11 @@ void GetWindowSize(int& width, int& height) {
 }
 
 HRESULT WINAPI MyDirectDrawCreate(GUID* lpGUID, IDirectDraw** lplpDD, IUnknown* pUnkOuter) {
+    MARKET_LOG_ONCE("DirectDrawCreate entered", "INFO");
     HRESULT hr = oDirectDrawCreate(lpGUID, lplpDD, pUnkOuter);
 
     if (!SUCCEEDED(hr) || !lplpDD || !*lplpDD) {
-        // logger.sendMessage("Failed to create IDirectDraw object!");
+        MARKET_LOG_ONCE("Failed to create IDirectDraw object!", "ERROR");
         return hr;
     }
 
@@ -117,17 +117,17 @@ HRESULT WINAPI MyDirectDrawCreate(GUID* lpGUID, IDirectDraw** lplpDD, IUnknown* 
     pCreateSurface = (CreateSurfaceFn)vTable[6];
 
     if (MH_CreateHook(pCreateSurface, &MyCreateSurface, reinterpret_cast<void**>(&oCreateSurface)) != MH_OK) {
-        // logger.sendMessage("Failed to create hook for CreateSurface!");
+        MARKET_LOG_ONCE("Failed to create hook for CreateSurface!", "ERROR");
         return hr;
     }
 
     if (MH_EnableHook(pCreateSurface) != MH_OK) {
-        // logger.sendMessage("Failed to enable hook for CreateSurface!");
+        MARKET_LOG_ONCE("Failed to enable hook for CreateSurface!", "ERROR");
         MH_RemoveHook(pCreateSurface);
         return hr;
     }
 
-    // logger.sendMessage("CreateSurface hook enabled!");
+    market_log::event("CreateSurface hook enabled!");
 
     MH_DisableHook(pDirectDrawCreate);
     MH_RemoveHook(pDirectDrawCreate);
@@ -136,10 +136,11 @@ HRESULT WINAPI MyDirectDrawCreate(GUID* lpGUID, IDirectDraw** lplpDD, IUnknown* 
 }
 
 HRESULT STDMETHODCALLTYPE MyCreateSurface(IDirectDraw* pDirectDraw, LPDDSURFACEDESC lpDDSurfaceDesc, LPDIRECTDRAWSURFACE* lplpDDSurface, IUnknown* pUnkOuter) {
+    MARKET_LOG_ONCE("CreateSurface entered", "INFO");
     HRESULT hr = oCreateSurface(pDirectDraw, lpDDSurfaceDesc, lplpDDSurface, pUnkOuter);
 
     if (!SUCCEEDED(hr) || !lplpDDSurface || !*lplpDDSurface) {
-        // logger.sendMessage("Failed to create IDirectDrawSurface object!");
+        MARKET_LOG_ONCE("Failed to create IDirectDrawSurface object!", "ERROR");
         return hr;
     }
 
@@ -149,17 +150,17 @@ HRESULT STDMETHODCALLTYPE MyCreateSurface(IDirectDraw* pDirectDraw, LPDDSURFACED
     pBlt = (BltFn)vTable[5];
 
     if (MH_CreateHook(pBlt, &MyBlt, reinterpret_cast<void**>(&oBlt)) != MH_OK) {
-        // logger.sendMessage("Failed to create hook for Blt!");
+        MARKET_LOG_ONCE("Failed to create hook for Blt!", "ERROR");
         return hr;
     }
 
     if (MH_EnableHook(pBlt) != MH_OK) {
-        // logger.sendMessage("Failed to enable hook for Blt!");
+        MARKET_LOG_ONCE("Failed to enable hook for Blt!", "ERROR");
         MH_RemoveHook(pBlt);
         return hr;
     }
 
-    // logger.sendMessage("Blt hook enabled!");
+    market_log::event("Blt hook enabled!");
 
     MH_DisableHook(pCreateSurface);
     MH_RemoveHook(pCreateSurface);
@@ -219,21 +220,62 @@ void ExecuteTrade() {
     }
 }
 
+bool MainInit(HWND hwnd);
+
+// A localized build may assign its caption after CreateWindowEx returns.
+// Only inspect the game's own foreground window on the UI thread.
+static void TryLateWindowInit() {
+    if (g_hwnd) return;
+    static thread_local DWORD previous = 0;
+    const DWORD now = GetTickCount();
+    if (now - previous < 250) return;
+    previous = now;
+
+    HWND hwnd = GetForegroundWindow();
+    DWORD pid = 0;
+    const DWORD tid = hwnd ? GetWindowThreadProcessId(hwnd, &pid) : 0;
+    if (!hwnd || pid != GetCurrentProcessId()) {
+        MARKET_LOG_ONCE("Late init: waiting for game focus", "INFO");
+        return;
+    }
+    if (tid != GetCurrentThreadId()) {
+        MARKET_LOG_ONCE("Late init: UI and render threads differ", "WARN");
+        return;
+    }
+    wchar_t title[256]{};
+    if (!GetWindowTextW(hwnd, title, 256) || lstrcmpiW(title, L"Crusader") != 0) {
+        MARKET_LOG_ONCE("Late init: waiting for Crusader title", "INFO");
+        return;
+    }
+    // Reading the title may dispatch messages. Recheck before initializing.
+    if (g_hwnd || !IsWindow(hwnd)) return;
+    g_hwnd = hwnd;
+    market_log::event("Crusader window matched (late)");
+    if (!MainInit(hwnd))
+        market_log::event("Late init failed", "ERROR");
+}
+
 HRESULT WINAPI MyBlt(IDirectDrawSurface* pDestSurface, LPCRECT lpDestRect, IDirectDrawSurface* pSrcSurface, LPCRECT lpSrcRect, DWORD dwFlags, LPDDBLTFX lpDDBltFx) {
-    ExecuteTrade();
+    MARKET_LOG_ONCE("First Blt callback", "INFO");
+    TryLateWindowInit();
+    if (oWndProc) ExecuteTrade();
 
     HRESULT hr = oBlt(pDestSurface, lpDestRect, pSrcSurface, lpSrcRect, dwFlags, lpDDBltFx);
 
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        MARKET_LOG_ONCE("Blt failed", "WARN");
         return hr;
+    }
 
     if (!Menu::IsOpenMenu())
         return hr;
 
     HDC hDC;
 
-    if (!SUCCEEDED(pDestSurface->GetDC(&hDC)))
+    if (!SUCCEEDED(pDestSurface->GetDC(&hDC))) {
+        MARKET_LOG_ONCE("Menu GetDC failed", "ERROR");
         return E_FAIL;
+    }
 
     std::string currentProductName = availableProducts[indexCurrentProduct];
 
@@ -249,25 +291,30 @@ HRESULT WINAPI MyBlt(IDirectDrawSurface* pDestSurface, LPCRECT lpDestRect, IDire
     Menu::DrawButton(RECT{190, 104, 239, 133}, L"←", ChoosePrevProduct);
     Menu::DrawButton(RECT{243, 104, 292, 133}, L"→", ChooseNextProduct);
 
-    pDestSurface->ReleaseDC(hDC);
+    if (FAILED(pDestSurface->ReleaseDC(hDC))) {
+        MARKET_LOG_ONCE("Menu ReleaseDC failed", "ERROR");
+    } else {
+        MARKET_LOG_ONCE("First menu draw completed", "INFO");
+    }
 
     return hr;
 }
 
 bool MainInit(HWND hwnd) {
+    market_log::event("MainInit started");
     Menu::Init(g_hwnd);
     availableProducts = driver.getAvailableProducts();
     ResetAllSettings();
     lastTradeTime = std::chrono::high_resolution_clock::now();
 
-    // logger.sendMessage("Setting new window procedure...");
+    market_log::number("Products loaded", static_cast<unsigned long>(availableProducts.size()));
     oWndProc = (WNDPROC)SetWindowLongPtr(hwnd, GWLP_WNDPROC, (LONG_PTR)MyWndProc);
     if (!oWndProc) {
-        // logger.sendMessage("Failed to set new window procedure.");
+        market_log::number("Window procedure failed, Win32 error", GetLastError(), "ERROR");
         return false;
     }
 
-    // logger.sendMessage("Initialization completed successfully.");
+    market_log::event("MainInit complete");
     return true;
 }
 
@@ -284,14 +331,12 @@ HWND WINAPI MyCreateWindowExA(
         char windowTitle[256];
         GetWindowTextA(hwnd, windowTitle, sizeof(windowTitle));
 
-        std::string titleString(windowTitle);
-
-        // logger.sendMessage("Create window: " + titleString);
+        MARKET_LOG_ONCE("Window callback A", "INFO");
 
         if (ContainsWordIgnoreCase(windowTitle, "Crusader")) {
             g_hwnd = hwnd;
 
-            // logger.sendMessage("Crusader find!");
+            market_log::event("Crusader window matched (A)");
 
             MainInit(hwnd);
 
@@ -323,14 +368,12 @@ HWND WINAPI MyCreateWindowExW(
         char windowTitle[256];
         WideCharToMultiByte(CP_ACP, 0, windowTitleW, -1, windowTitle, sizeof(windowTitle), NULL, NULL);
 
-        std::string titleString(windowTitle);
-
-        // logger.sendMessage("Create window: " + titleString);
+        MARKET_LOG_ONCE("Window callback W", "INFO");
 
         if (ContainsWordIgnoreCase(windowTitle, "Crusader")) {
             g_hwnd = hwnd;
 
-            // logger.sendMessage("Crusader find!");
+            market_log::event("Crusader window matched (W)");
 
             MainInit(hwnd);
 
@@ -409,6 +452,8 @@ void CleanupHooks() {
 }
 
 LRESULT __stdcall MyWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (uMsg == WM_KEYDOWN && wParam == 'M' && !(lParam & (1L << 30)))
+        market_log::event("M received");
     return Menu::ImplWin32_WndProcHandler(oWndProc, hWnd, uMsg, wParam, lParam);
 }
 
